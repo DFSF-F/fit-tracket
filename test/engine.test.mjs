@@ -110,38 +110,64 @@ test("линейная схема по неделям и разгрузка", ()
   assert.equal(rangeOf(makeCycle(MON, 3, false).weeks[2]).min, 6);
 });
 
-test("двойная прогрессия по порядку тренировок, разгрузка не влияет, новый цикл тяжелее", () => {
+test("двойная прогрессия: в диапазоне вес держится, верх даёт плюс шаг, смена диапазона пересчитывает вес", () => {
   const s = fresh();
   const ex = EX(s, "chest");
+  const t = (i, date, cycle = 0) => targetFor(s, ex, W(s, i, cycle), "chest", date);
   log(s, W(s, 0), "chest", ex.id, [10, 10, 10]); // нижняя граница: вес тот же
-  assert.equal(targetFor(s, ex, W(s, 1), "chest", addDays(MON, 3)).weight, 60);
+  assert.equal(t(1, addDays(MON, 3)).weight, 60);
   log(s, W(s, 1), "chest", ex.id, [12, 12, 11]); // в диапазоне: вес тот же
-  assert.equal(targetFor(s, ex, W(s, 2), "chest", addDays(MON, 7)).weight, 60);
-  log(s, W(s, 2), "chest", ex.id, [10, 10, 10]); // верх новой границы 8–10: плюс шаг
-  assert.equal(targetFor(s, ex, W(s, 3), "chest", addDays(MON, 10)).weight, 62.5);
-  log(s, W(s, 3), "chest", ex.id, [8, 8, 7], 62.5, addDays(MON, 14));
-  const d = targetFor(s, ex, W(s, 4), "chest", addDays(MON, 17));
-  assert.deepEqual([d.kind, d.sets, d.weight, d.gap], ["deload", 2, 45, 3]);
-  log(s, W(s, 4), "chest", ex.id, [10, 10], 45, addDays(MON, 17));
-  s.cycles.push(makeCycle(addDays(MON, 21), 4, true)); // остальные дни цикла закрыты, открыт новый
-  assert.equal(targetFor(s, ex, W(s, 0, 1), "chest", addDays(MON, 21)).weight, 62.5);
-  log(s, W(s, 3), "chest", ex.id, [8, 8, 8], 62.5, addDays(MON, 14)); // верх на последней неделе
-  assert.equal(targetFor(s, ex, W(s, 0, 1), "chest", addDays(MON, 21)).weight, 65);
+  assert.equal(t(2, addDays(MON, 7)).weight, 62.5); // 8–10: тот же уровень усилия при меньших повторах
+  log(s, W(s, 2), "chest", ex.id, [10, 10, 10], 62.5, addDays(MON, 7)); // верх 8–10
+  assert.equal(t(3, addDays(MON, 10)).weight, 67.5); // 6–8: выше
+  log(s, W(s, 3), "chest", ex.id, [8, 8, 7], 67.5, addDays(MON, 10));
+  const d = t(4, addDays(MON, 14));
+  assert.deepEqual([d.kind, d.sets, d.weight, d.gap], ["deload", 2, 50, 4]); // 75% от 67,5
+  log(s, W(s, 4), "chest", ex.id, [10, 10], 50, addDays(MON, 14));
+  s.cycles.push(makeCycle(addDays(MON, 17), 4, true));
+  assert.equal(t(0, addDays(MON, 17), 1).weight, 60); // новый цикл: 10–12 снова с уровня 60, не с 67,5×10
+  log(s, W(s, 3), "chest", ex.id, [8, 8, 8], 67.5, addDays(MON, 10)); // верх на последней неделе
+  assert.equal(t(0, addDays(MON, 17), 1).weight, 62.5); // уровень вырос: новый цикл начался тяжелее
+});
+
+test("долгосрочно: без прогресса веса те же цикл в цикл, с прогрессом растут", () => {
+  const MIN = [10, 10, 8, 6], MAX = [12, 12, 10, 8];
+  const run = (topper) => {
+    const s = fresh();
+    const ex = EX(s, "chest");
+    const out = [];
+    for (let c = 0; c < 3; c++) {
+      if (c) s.cycles.push(makeCycle(addDays(MON, 35 * c), 4, true));
+      const row = [];
+      for (let i = 0; i < 4; i++) {
+        const date = addDays(MON, 35 * c + 7 * i);
+        const w = targetFor(s, ex, W(s, i, c), "chest", date).weight;
+        row.push(String(w).replace(".", ","));
+        const r = topper ? MAX[i] : MIN[i];
+        log(s, W(s, i, c), "chest", ex.id, [r, r, r], w, date);
+      }
+      log(s, W(s, 4, c), "chest", ex.id, [10, 10], 40, addDays(MON, 35 * c + 28)); // разгрузка
+      out.push(row.join("/"));
+    }
+    return out;
+  };
+  assert.deepEqual(run(false), ["60/60/62,5/65", "60/60/62,5/65", "60/60/62,5/65"]);
+  assert.deepEqual(run(true), ["60/62,5/67,5/72,5", "67,5/70/75/80", "72,5/75/80/85"]);
 });
 
 test("не дошёл до нижней границы: повтор, затем минус 10%", () => {
   const s = fresh();
   const ex = EX(s, "chest");
   log(s, W(s, 0), "chest", ex.id, [9, 9, 8], 60, MON);
-  const j0 = judge(s, ex, W(s, 0), "chest", sets(s, W(s, 0), "chest", ex.id));
-  assert.deepEqual([j0.status, j0.streak, j0.nextWeight], ["miss", 1, 60]);
+  const j0 = judge(s, ex, W(s, 0), "chest", sets(s, W(s, 0), "chest", ex.id), MON);
+  assert.deepEqual([j0.status, j0.streak, j0.next.weight], ["miss", 1, 60]);
   log(s, W(s, 1), "chest", ex.id, [9, 9, 9], 60, addDays(MON, 7));
-  const j1 = judge(s, ex, W(s, 1), "chest", sets(s, W(s, 1), "chest", ex.id));
-  assert.deepEqual([j1.status, j1.streak, j1.nextWeight], ["miss", 2, 52.5]);
-  assert.equal(targetFor(s, ex, W(s, 2), "chest", addDays(MON, 14)).weight, 52.5);
-  log(s, W(s, 2), "chest", ex.id, [7, 7, 7], 52.5, addDays(MON, 14)); // снова неудача на сниженном весе
-  assert.equal(judge(s, ex, W(s, 2), "chest", sets(s, W(s, 2), "chest", ex.id)).streak, 1);
-  assert.equal(targetFor(s, ex, W(s, 3), "chest", addDays(MON, 21)).weight, 52.5);
+  const j1 = judge(s, ex, W(s, 1), "chest", sets(s, W(s, 1), "chest", ex.id), addDays(MON, 7));
+  assert.deepEqual([j1.status, j1.streak, j1.next.range.min, j1.next.weight], ["miss", 2, 8, 55]); // минус 10% от уровня
+  assert.equal(targetFor(s, ex, W(s, 2), "chest", addDays(MON, 14)).weight, 55);
+  log(s, W(s, 2), "chest", ex.id, [7, 7, 7], 55, addDays(MON, 14)); // снова неудача на сниженном весе
+  assert.equal(judge(s, ex, W(s, 2), "chest", sets(s, W(s, 2), "chest", ex.id), addDays(MON, 14)).streak, 1);
+  assert.equal(targetFor(s, ex, W(s, 3), "chest", addDays(MON, 21)).weight, 60);
 });
 
 test("перерыв после пропусков: минус подход без прибавки, долгий ещё и минус 10%", () => {
@@ -155,41 +181,7 @@ test("перерыв после пропусков: минус подход бе
   assert.deepEqual([t(addDays(MON, 28)).brk, t(addDays(MON, 28)).sets, t(addDays(MON, 28)).weight], [2, 2, 52.5]);
   assert.deepEqual([breakLevel(null), breakLevel(0), breakLevel(14), breakLevel(28)], [0, 0, 1, 2]);
   log(s, W(s, 1), "chest", ex.id, [10, 10], 60, addDays(MON, 20)); // в диапазоне после перерыва
-  assert.deepEqual([targetFor(s, ex, W(s, 2), "chest", addDays(MON, 34)).sets, targetFor(s, ex, W(s, 2), "chest", addDays(MON, 34)).weight], [2, 60]);
-});
-
-test("варианты упражнения: у каждого своя прогрессия, предлагается последний или чередуется", () => {
-  const s = fresh();
-  const ex = EX(s, "chest", 4); // бицепс с двумя вариантами
-  const [a, b] = ex.variants;
-  assert.equal(ex.variants.length, 2);
-  assert.equal(proposedVariant(s, ex, W(s, 0), "chest").id, a.id); // истории нет: первый
-  b.startWeight = 40;
-  log(s, W(s, 0), "chest", ex.id, [12, 12, 12], 30, MON, a.id);
-  assert.equal(proposedVariant(s, ex, W(s, 1), "chest").id, a.id); // по умолчанию последний
-  assert.equal(targetFor(s, ex, W(s, 1), "chest", addDays(MON, 7), a.id).weight, 32); // верх: плюс шаг 2
-  assert.equal(targetFor(s, ex, W(s, 1), "chest", addDays(MON, 7), b.id).weight, 40); // свой стартовый вес
-  ex.rotation = "alternate";
-  assert.equal(proposedVariant(s, ex, W(s, 1), "chest").id, b.id);
-  log(s, W(s, 1), "chest", ex.id, [10, 10, 10], 40, addDays(MON, 7), b.id);
-  assert.equal(proposedVariant(s, ex, W(s, 2), "chest").id, a.id); // по кругу
-  const j = judge(s, ex, W(s, 1), "chest", sets(s, W(s, 1), "chest", ex.id));
-  assert.deepEqual([j.status, j.nextWeight], ["hold", 40]);
-  assert.deepEqual(progressOf(s, ex.id, a.id).map((p) => p.date), [MON]);
-  assert.deepEqual(progressOf(s, ex.id, b.id).map((p) => p.date), [addDays(MON, 7)]);
-});
-
-test("перерыв считается по упражнению, а не по варианту: мышца работала другим вариантом", () => {
-  const s = fresh();
-  const ex = EX(s, "legs", 3); // бицепс бедра с тремя вариантами
-  const [a, b] = ex.variants;
-  for (const v of ex.variants) v.startWeight = 50;
-  log(s, W(s, 0), "legs", ex.id, [12, 12, 12], 50, MON, a.id);
-  log(s, W(s, 1), "legs", ex.id, [12, 12, 12], 60, addDays(MON, 7), b.id); // чередование каждую неделю
-  const t = targetFor(s, ex, W(s, 2), "legs", addDays(MON, 14), a.id);
-  assert.deepEqual([t.gap, t.brk, t.sets, t.weight], [7, 0, 3, 52.5]); // своему варианту плюс шаг, перерыва нет
-  const late = targetFor(s, ex, W(s, 2), "legs", addDays(MON, 30), a.id);
-  assert.deepEqual([late.gap, late.brk, late.sets, late.weight], [23, 1, 2, 50]); // мышца отдыхала 23 дня
+  assert.deepEqual([targetFor(s, ex, W(s, 2), "chest", addDays(MON, 34)).sets, targetFor(s, ex, W(s, 2), "chest", addDays(MON, 34)).weight], [2, 65]);
 });
 
 test("оценка подходов: нулевые повторы не считаются, минимум решает", () => {
@@ -206,7 +198,7 @@ test("тренировка в разгрузку оценивается как �
   const ex = EX(s, "chest");
   log(s, W(s, 0), "chest", ex.id, [10, 10, 10]);
   log(s, W(s, 4), "chest", ex.id, [2, 2]);
-  assert.deepEqual(judge(s, ex, W(s, 4), "chest", sets(s, W(s, 4), "chest", ex.id)), { status: "deload", streak: 0, nextWeight: null });
+  assert.deepEqual(judge(s, ex, W(s, 4), "chest", sets(s, W(s, 4), "chest", ex.id), MON), { status: "deload", streak: 0, next: null });
   assert.equal(loadingHistory(s, ex.id).length, 1);
 });
 

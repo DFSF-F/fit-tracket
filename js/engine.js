@@ -159,23 +159,59 @@ export function slotStatus(state, weekId, day) {
   return "open";
 }
 
+// Номер первой тренировки каждой недели в общем порядке плана и номер дня внутри недели
+function slotIndex(state) {
+  const days = slotDays(state);
+  const dayIdx = new Map(days.map((d, i) => [d.id, i]));
+  const base = new Map();
+  let n = 0;
+  for (const cycle of state.cycles) for (const week of cycle.weeks) { base.set(week.id, n); n += days.length; }
+  return { days, dayIdx, base };
+}
+
+function makeSlot(cycle, cycleIdx, week, weekIdx, day, state) {
+  return { cycle, cycleIdx, week, weekIdx, weekId: week.id, day: day.id, kind: day.kind, status: slotStatus(state, week.id, day.id) };
+}
+
 export function allSlots(state) {
+  const { days } = slotIndex(state);
   const out = [];
-  state.cycles.forEach((cycle, cycleIdx) => {
-    cycle.weeks.forEach((week, weekIdx) => {
-      for (const day of slotDays(state)) out.push({ cycle, cycleIdx, week, weekIdx, weekId: week.id, day: day.id, kind: day.kind, status: slotStatus(state, week.id, day.id) });
-    });
-  });
+  state.cycles.forEach((cycle, cycleIdx) => cycle.weeks.forEach((week, weekIdx) => {
+    for (const day of days) out.push(makeSlot(cycle, cycleIdx, week, weekIdx, day, state));
+  }));
   return out;
 }
 
 export function slotOrder(state, weekId, day) {
-  return allSlots(state).findIndex((s) => s.weekId === weekId && s.day === day);
+  const { dayIdx, base } = slotIndex(state);
+  return base.has(weekId) ? base.get(weekId) + (dayIdx.get(day) ?? 0) : -1;
 }
 
 // Первая непройденная и непропущенная тренировка. Все закрыты: null.
 export function currentSlot(state) {
-  return allSlots(state).find((s) => s.status === "open") || null;
+  const { days } = slotIndex(state);
+  for (let cycleIdx = 0; cycleIdx < state.cycles.length; cycleIdx++) {
+    const cycle = state.cycles[cycleIdx];
+    for (let weekIdx = 0; weekIdx < cycle.weeks.length; weekIdx++) {
+      for (const day of days) {
+        const slot = makeSlot(cycle, cycleIdx, cycle.weeks[weekIdx], weekIdx, day, state);
+        if (slot.status === "open") return slot;
+      }
+    }
+  }
+  return null;
+}
+
+// Следующая неделя нагрузки после данной, в этом цикле или в следующем. Нет: null.
+export function nextLoadWeek(state, weekId) {
+  let found = false;
+  for (const cycle of state.cycles) {
+    for (const week of cycle.weeks) {
+      if (week.id === weekId) found = true;
+      else if (found && week.kind === "load") return week;
+    }
+  }
+  return null;
 }
 
 // Добавляет цикл, когда в последнем не осталось открытых тренировок.
@@ -261,9 +297,18 @@ export function loadingHistory(state, exId, before, variantId) {
   return out.sort((a, b) => a.order - b.order || (a.session.date < b.session.date ? -1 : 1));
 }
 
-// Когда упражнение делали в последний раз, любым вариантом: от этого считается перерыв мышцы.
+// Когда упражнение делали в последний раз, любым вариантом, разгрузка в том числе: от этого считается перерыв мышцы.
 export function lastDone(state, exId, before) {
-  return loadingHistory(state, exId, before, null).at(-1) || null;
+  const limit = before ? slotOrder(state, before.weekId, before.day) : Infinity;
+  let best = null;
+  for (const session of state.sessions) {
+    const sets = liveSets(setsIn(session, exId));
+    if (!sets.length || !weekById(state, session.week)) continue;
+    const order = slotOrder(state, session.week, session.day);
+    if (order >= limit || (best && (order < best.order || (order === best.order && session.date <= best.session.date)))) continue;
+    best = { session, sets, order };
+  }
+  return best;
 }
 
 // Двойная прогрессия: верх диапазона во всех подходах, диапазон или ниже нижней границы.
@@ -300,6 +345,35 @@ export function proposedVariant(state, ex, weekId, day) {
   return ex.variants[(ex.variants.indexOf(used) + 1) % ex.variants.length];
 }
 
+// Опорный уровень варианта: вес, с которым выполняется нижняя граница диапазона повторов, в единицах
+// расчётного 1ПМ. Растёт только за счёт выполненной прогрессии (верх диапазона), поэтому от цикла к циклу
+// план не уезжает сам по себе; откат на 10% после двух неудач его снижает.
+export function anchorOf(ex, variant, history, range) {
+  let a = variant.startWeight * (1 + (history[0]?.range ?? range).min / 30);
+  history.forEach((h, i) => {
+    const w = weightOf(h.sets);
+    const k = 1 + h.range.min / 30;
+    const verdict = evaluate(h.sets, h.range);
+    if (verdict === "up") a = Math.max(a, (w + ex.step) * k);
+    else if (verdict === "hold") a = Math.max(a, w * k);
+    else if (missStreak(history.slice(0, i + 1)) >= BACKOFF_AFTER) a = BACKOFF * w * k;
+  });
+  return a;
+}
+
+// Вес и подходы недели нагрузки для варианта: от опорного уровня через формулу Эпли.
+// При смене диапазона вес пересчитывается, чтобы усилие осталось тем же: больше повторов, ниже вес.
+function loadPlan(state, ex, variant, history, range, brk, last) {
+  let weight = variant.startWeight || null;
+  if (last) {
+    let a = anchorOf(ex, variant, history, range);
+    if (brk && evaluate(last.sets, last.range) === "up") a -= ex.step * (1 + last.range.min / 30); // после перерыва прибавку откладываем
+    if (brk === 2) a *= BREAK.weight; // долгий перерыв: минус 10%
+    weight = floorStep(a / (1 + range.min / 30), ex.step);
+  }
+  return { sets: Math.max(1, ex.sets - (brk ? BREAK.sets : 0)), weight };
+}
+
 // Цель варианта упражнения в слоте на дату: подходы, диапазон повторов и вес.
 export function targetFor(state, ex, weekId, day, date, variantId) {
   const loc = weekById(state, weekId);
@@ -318,36 +392,32 @@ export function targetFor(state, ex, weekId, day, date, variantId) {
     const from = last ? weightOf(last.sets) : variant.startWeight;
     return { ...base, kind: "deload", sets: Math.max(1, Math.ceil(ex.sets * DELOAD.sets)), weight: from ? floorStep(from * DELOAD.weight, ex.step) : null, gap, brk: 0 };
   }
-
-  let weight = variant.startWeight || null;
-  let note = "start";
-  if (last) {
-    const w = weightOf(last.sets);
-    const status = evaluate(last.sets, last.range);
-    note = status;
-    if (status === "up") weight = brk ? w : round1(w + ex.step); // после перерыва прибавку откладываем
-    else if (status === "miss" && missStreak(history) >= BACKOFF_AFTER) weight = floorStep(w * BACKOFF, ex.step);
-    else weight = w;
-    if (brk === 2) weight = floorStep(weight * BREAK.weight, ex.step); // долгий перерыв: вес минус 10%
-  }
-  return { ...base, kind: "load", sets: Math.max(1, ex.sets - (brk ? BREAK.sets : 0)), weight, note, gap, brk };
+  return { ...base, kind: "load", ...loadPlan(state, ex, variant, history, range, brk, last), gap, brk };
 }
 
-// Оценка записанной тренировки: статус, счётчик неудач и вес на следующую тренировку без учёта перерыва.
-export function judge(state, ex, weekId, day, sets) {
+// Оценка записанной тренировки: статус, счётчик неудач и цель на следующую неделю нагрузки этого дня.
+export function judge(state, ex, weekId, day, sets, date) {
   const loc = weekById(state, weekId);
   if (!loc) return null;
-  if (loc.week.kind === "deload") return { status: "deload", streak: 0, nextWeight: null };
+  if (loc.week.kind === "deload") return { status: "deload", streak: 0, next: null };
+  const variant = sets.length ? variantIdOf(sets[0], ex) : null;
   const range = rangeOf(loc.week);
   const status = evaluate(sets, range);
-  const variant = sets.length ? variantIdOf(sets[0], ex) : null;
-  const history = loadingHistory(state, ex.id, { weekId, day }, variant);
-  const streak = status === "miss" ? missStreak([...history, { sets, range }]) : 0;
-  const w = weightOf(sets);
-  let nextWeight = w;
-  if (status === "up") nextWeight = round1(w + ex.step);
-  else if (streak >= BACKOFF_AFTER) nextWeight = floorStep(w * BACKOFF, ex.step);
-  return { status, streak, nextWeight };
+  const entry = { sets, range }; // эта тренировка уже записана и участвует в расчёте следующей цели
+  const history = [...loadingHistory(state, ex.id, { weekId, day }, variant), entry];
+  const streak = status === "miss" ? missStreak(history) : 0;
+  const next = nextLoadWeek(state, weekId);
+  const first = scheme(state.settings.weeks)[0]; // после последней недели цикла новая начинается с этого диапазона
+  const nextRange = next ? rangeOf(next) : { min: first, max: first + RANGE_PAD };
+  const sessionDate = findSession(state, weekId, day)?.date || date;
+  const after = loc.cycle.weeks[loc.weekIdx + 1]; // разгрузка между этой неделей и целью нового цикла
+  const deload = after?.kind === "deload" ? targetFor(state, ex, after.id, day, date, variant) : null;
+  return {
+    status,
+    streak,
+    next: { range: nextRange, ...loadPlan(state, ex, variantOf(ex, variant), history, nextRange, breakLevel(diffDays(sessionDate, date)), entry) },
+    deload: deload ? { sets: deload.sets, range: deload.range, weight: deload.weight } : null,
+  };
 }
 
 // Формула Эпли: расчётный максимум одного повторения из веса и повторов.

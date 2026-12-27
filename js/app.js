@@ -76,11 +76,13 @@ function empty(title, text, action = "") {
 
 // ---------- Сегодня ----------
 
-function verdictText(j, t, sets) {
-  const next = j.nextWeight == null || j.nextWeight === E.weightOf(sets) ? "вес тот же" : `${fmtNum(j.nextWeight)} кг`;
-  if (j.status === "up") return `Все подходы по ${t.range.max}. В следующий раз ${next}`;
-  if (j.status === "hold") return `В диапазоне. В следующий раз ${next}`;
-  if (j.status === "miss") return j.streak >= E.BACKOFF_AFTER ? `${j.streak}-я тренировка подряд ниже ${t.range.min}. В следующий раз ${next}` : `Ниже ${t.range.min} в одном из подходов. В следующий раз ${next}`;
+// Вердикт после тренировки и цель на следующую: диапазон может смениться, поэтому показываем её целиком
+function verdictText(j, t) {
+  const aim = (n) => `${n.sets} × ${fmtRange(n.range)}${n.weight == null ? "" : ` на ${fmtNum(n.weight)} кг`}`;
+  const follow = !j.next ? "" : j.deload ? `Дальше разгрузка: ${aim(j.deload)}, затем новый цикл: ${aim(j.next)}` : `Следующая: ${aim(j.next)}`;
+  if (j.status === "up") return `Все подходы по ${t.range.max}. ${follow}`;
+  if (j.status === "hold") return `В диапазоне. ${follow}`;
+  if (j.status === "miss") return `${j.streak >= E.BACKOFF_AFTER ? `${j.streak}-я тренировка подряд ниже` : "Ниже"} ${t.range.min}. ${follow}`;
   return "";
 }
 
@@ -102,9 +104,9 @@ function renderEx(ex, v) {
     if (t?.kind === "deload") verdict = "Разгрузка: на прогрессию не влияет";
     else if (sets.length < total) verdict = `Записано ${sets.length} из ${total}`;
     else {
-      const j = E.judge(state, ex, v.weekId, v.day, sets);
+      const j = E.judge(state, ex, v.weekId, v.day, sets, today);
       status = j.status;
-      verdict = verdictText(j, t, sets);
+      verdict = verdictText(j, t);
     }
   }
   const editor = !open ? "" : `<div class="ex-editor">
@@ -155,7 +157,7 @@ function renderToday() {
   const when = plan ? (plan.date === today ? "на сегодня" : `прогноз на ${fmtDate(plan.date)}`) : "";
   const weekend = isCurrent && state.settings.weekendsOff && E.isWeekend(today) ? " Сегодня выходной по настройкам: если всё же тренируешься, просто записывай, прогноз перестроится." : "";
   const head = v.status === "done" ? `Записана ${fmtDate(v.date)}.` : isCurrent ? `Следующая по плану, ${when}. Вес и повторы подставлены, записывай по мере выполнения.${weekend}` : `План на эту тренировку: ${esc(dayTitle(v.day))}, неделя ${v.loc ? v.loc.weekIdx + 1 : 1}${when ? `, ${when}` : ""}.`;
-  return `${notice}${cycleStrip(v.loc?.cycle, v.cur?.weekId, v.loc?.cycle === E.weekById(state, v.cur?.weekId)?.cycle ? v.weekId : null, "h1")}
+  return `${notice}${cycleStrip(v.loc?.cycle, v.cur?.weekId, v.weekId, "h1")}
     <div class="seg" role="group" aria-label="День">${E.slotDays(state).map((d) => {
       const st = v.weekId ? E.slotStatus(state, v.weekId, d.id) : "open";
       return `<button type="button" data-action="day" data-day="${d.id}" aria-pressed="${d.id === v.day}">${esc(d.short)}${st === "done" ? `<small data-state="done">${d.kind === "cardio" ? "выполнено" : "записана"}</small>` : st === "skipped" ? '<small data-state="skipped">пропуск</small>' : ""}</button>`;
@@ -217,7 +219,7 @@ function renderPlan() {
   return `<h1>План по неделям</h1>
     <div class="cyclenav">
       <button type="button" class="btn" data-action="cycle-prev" data-idx="${ci - 1}"${ci === 0 ? " disabled" : ""} aria-label="Предыдущий цикл">‹</button>
-      <h2>Цикл ${ci + 1}${ci > 0 ? `, с ${fmtDate(cycle.start)}` : ""}</h2>
+      <h2>Цикл ${ci + 1} из ${state.cycles.length}${ci > 0 ? `, с ${fmtDate(cycle.start)}` : ""}</h2>
       <button type="button" class="btn" data-action="cycle-next" data-idx="${ci + 1}"${ci === state.cycles.length - 1 ? " disabled" : ""} aria-label="Следующий цикл">›</button>
     </div>
     ${cycleStrip(cycle, nowWeek, null, "h3", current ? null : open ? "Цикл не закрыт" : "Цикл пройден")}
@@ -236,6 +238,7 @@ function renderPlan() {
       <li><b>В диапазоне</b><p>Все подходы от нижней до верхней границы: вес тот же, повторы растут.</p></li>
       <li><b>Ниже границы</b><p>Хотя бы один подход меньше нижней границы: вес тот же, тренировка повторяется.</p></li>
       <li><b>Две подряд</b><p>Две тренировки подряд ниже границы: вес минус 10% и снова вверх.</p></li>
+      <li><b>Смена диапазона</b><p>Когда диапазон повторов меняется, вес пересчитывается по формуле Эпли, чтобы усилие осталось тем же: больше повторов, ниже вес. Поэтому новый цикл начинается легче, а не с веса последней недели.</p></li>
       <li><b>Перерыв</b><p>${E.BREAK.days} дней без тренировки мышцы: минус один подход, вес без прибавки. ${E.BREAK.longDays} дней и больше: ещё и минус 10% веса.</p></li>
       <li><b>Варианты</b><p>У каждого варианта упражнения своя прогрессия и свой вес. Перерыв считается по упражнению целиком: мышца работала, даже если другим вариантом.</p></li>
     </ul>`;
@@ -371,6 +374,7 @@ function renderSettings() {
         <li><b>Неделя</b><p>Неделя цикла это три тренировки и день кардио, а не семь дней. Не успел, и план ждёт; пропустил, и он идёт дальше.</p></li>
         <li><b>Линейно</b><p>Диапазон повторов идёт от 10–12 к 6–8, вес растёт за счёт прогрессии. Интенсивность растёт, объём падает.</p></li>
         <li><b>Разгрузка</b><p>После недель нагрузки: половина подходов на 75% веса последней рабочей недели, 8–10 повторов. На прогрессию не влияет.</p></li>
+        <li><b>Циклы</b><p>Циклы идут один за другим без конца. Опорный уровень каждого варианта растёт, только когда выполняешь верх диапазона, поэтому из цикла в цикл план не уезжает сам по себе. Смена диапазона пересчитывает вес по Эпли, чтобы усилие оставалось тем же.</p></li>
         <li><b>Варианты</b><p>Разные движения в одном месте плана живут вариантами одного упражнения. Вес предсказывается по истории выбранного варианта, а перерыв считается по упражнению: мышца работала, каким бы вариантом ни.</p></li>
         <li><b>1ПМ</b><p>Расчётный максимум одного повтора по Эпли, чтобы сравнивать тренировки с разным числом повторов.</p></li>
       </ul>
@@ -389,7 +393,8 @@ function render() {
   const key = focusKey(document.activeElement); // клавиатура не теряет кнопку после перерисовки
   const cur = E.currentSlot(state);
   const loc = cur && E.weekById(state, cur.weekId);
-  $(".topbar p").textContent = loc ? (loc.week.kind === "deload" ? "Неделя разгрузки" : `Неделя ${loc.weekIdx + 1} из ${loc.cycle.weeks.length}`) : "";
+  const weekTitle = (loc) => (loc.week.kind === "deload" ? "неделя разгрузки" : `неделя ${loc.weekIdx + 1} из ${loc.cycle.weeks.length}`);
+  $(".topbar p").textContent = loc ? (state.cycles.length > 1 ? `Цикл ${loc.cycleIdx + 1}, ${weekTitle(loc)}` : loc.week.kind === "deload" ? "Неделя разгрузки" : `Неделя ${loc.weekIdx + 1} из ${loc.cycle.weeks.length}`) : "";
   $(".banner").hidden = !storageError;
   $(".banner p").textContent = storageError || "";
   for (const s of SCREENS) {
