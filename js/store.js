@@ -1,5 +1,5 @@
 // Состояние живёт в localStorage телефона. Экспорт и импорт — просто тот же JSON.
-import { makeCycle, makeState, WEEKS_MAX, WEEKS_MIN } from "./engine.js";
+import { makeState, migrate, todayISO, WEEKS_MAX, WEEKS_MIN } from "./engine.js";
 
 const KEY = "fit-tracket.v1";
 
@@ -13,7 +13,7 @@ export function load(today) {
   }
   if (!raw) return { state: makeState({ today }) };
   try {
-    return { state: check(JSON.parse(raw)) };
+    return { state: migrate(check(JSON.parse(raw)), today) };
   } catch {
     try { localStorage.setItem(`${KEY}.broken`, raw); } catch { /* оставить как есть */ }
     return { state: makeState({ today }), error: "Сохранённые данные не читаются, начат новый дневник. Старая копия оставлена в хранилище браузера." };
@@ -30,7 +30,7 @@ export function save(state) {
 }
 
 // Минимальная проверка формы, чтобы импорт или битые данные не уронили экран.
-export function check(obj) {
+export function check(obj, today) {
   const fail = () => new Error("Это не файл дневника");
   if (!obj || typeof obj !== "object" || !obj.settings || !obj.cycles?.length || !obj.days?.length || !obj.exercises || !Array.isArray(obj.sessions)) throw fail();
   const weeks = Number(obj.settings.weeks);
@@ -40,8 +40,7 @@ export function check(obj) {
   for (const day of obj.days) if (!day.id || !Array.isArray(day.exercises)) throw fail();
   for (const ex of Object.values(obj.exercises)) if (!ex.id || !ex.day || !ex.name) throw fail();
   for (const s of obj.sessions) if (!s.date || !s.day || typeof s.sets !== "object") throw fail();
-  for (const cycle of obj.cycles) if (!cycle.id) cycle.id = makeCycle(cycle.start, 4, true).id;
-  return obj;
+  return migrate(obj, today || todayISO());
 }
 
 export function exportFile(state, today) {

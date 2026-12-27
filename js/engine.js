@@ -1,10 +1,11 @@
-// Движок плана. Чистые функции над состоянием: циклы, недели, цели по упражнениям
-// и правило двойной прогрессии. Без DOM и хранилища, чтобы гонять тесты в node.
+// Движок плана. Чистые функции над состоянием: циклы из недель, неделя из трёх тренировок и дня кардио,
+// цели по вариантам упражнений, двойная прогрессия и поправки на пропуски. Без DOM и хранилища.
 
 export const DAYS = [
-  { id: "chest", title: "Грудь и бицепс", short: "Грудь" },
-  { id: "back", title: "Спина и трицепс", short: "Спина" },
-  { id: "legs", title: "Ноги", short: "Ноги" },
+  { id: "chest", title: "Грудь и бицепс", short: "Грудь", kind: "workout" },
+  { id: "back", title: "Спина и трицепс", short: "Спина", kind: "workout" },
+  { id: "legs", title: "Ноги", short: "Ноги", kind: "workout" },
+  { id: "cardio", title: "Кардио", short: "Кардио", kind: "cardio" },
 ];
 
 export const MUSCLES = [
@@ -34,6 +35,14 @@ export const DELOAD = { sets: 0.5, weight: 0.75, reps: 8 };
 // Две тренировки подряд ниже нижней границы: вес минус 10% и снова вверх.
 export const BACKOFF = 0.9;
 export const BACKOFF_AFTER = 2;
+// Перерыв в тренировках мышцы: от days суток минус подход и без прибавки, от longDays ещё и вес минус weight.
+// Сила сохраняется 2–4 недели без тренировок, так что короткий перерыв не требует сбавлять вес.
+export const BREAK = { days: 14, longDays: 28, sets: 1, weight: 0.9 };
+// Какой вариант упражнения предлагать: последний выполнявшийся или чередовать по кругу
+export const ROTATIONS = [
+  { id: "last", title: "Последний" },
+  { id: "alternate", title: "Чередовать" },
+];
 
 const DAY_MS = 86400000;
 
@@ -65,21 +74,30 @@ export function diffDays(from, to) {
   return Math.round((parseISO(to) - parseISO(from)) / DAY_MS);
 }
 
+export const isWeekend = (iso) => {
+  const d = parseISO(iso).getDay();
+  return d === 0 || d === 6;
+};
+
 const round1 = (x) => Math.round((x + Number.EPSILON) * 10) / 10;
 const floorStep = (x, step) => round1(Math.floor((x + 1e-9) / step) * step);
+
+let counter = 0;
+export function uid(prefix = "id") {
+  return `${prefix}${Date.now().toString(36)}${(counter++).toString(36)}`;
+}
 
 export function scheme(weeks) {
   return SCHEME[weeks] || SCHEME[4];
 }
 
-export function makeCycle(startMonday, weeks, deload) {
-  const list = scheme(weeks).map((rep) => ({ kind: "load", rep }));
-  if (deload) list.push({ kind: "deload" });
-  return { id: uid(), start: startMonday, weeks: list };
-}
+export const makeWeek = (rep) => ({ id: uid("w"), kind: "load", rep });
+export const makeDeload = () => ({ id: uid("w"), kind: "deload" });
 
-export function cycleEnd(cycle) {
-  return addDays(cycle.start, cycle.weeks.length * 7);
+export function makeCycle(startISO, weeks, deload) {
+  const list = scheme(weeks).map(makeWeek);
+  if (deload) list.push(makeDeload());
+  return { id: uid("c"), start: startISO, weeks: list };
 }
 
 export function rangeOf(week) {
@@ -87,64 +105,165 @@ export function rangeOf(week) {
   return { min, max: min + RANGE_PAD };
 }
 
-// Где лежит дата: цикл, его номер и индекс недели. null, если дата вне всех циклов.
-export function locate(state, date) {
+// ---------- упражнения и варианты ----------
+
+export function exercisesOf(state, dayId) {
+  return state.days.find((d) => d.id === dayId)?.exercises.map((id) => state.exercises[id]).filter(Boolean) || [];
+}
+
+export const liveSets = (sets) => sets.filter((s) => s.r > 0);
+export const setsIn = (session, exId) => session?.sets?.[exId] || [];
+export const sessionHasData = (session) => !!session.cardio || Object.values(session.sets).some((sets) => liveSets(sets).length);
+export const weightOf = (sets) => Math.max(...liveSets(sets).map((s) => s.w));
+
+export const makeVariant = (name, startWeight = 0) => ({ id: uid("v"), name, startWeight });
+export const variantOf = (ex, id) => ex.variants.find((v) => v.id === id) || ex.variants[0];
+export const variantIdOf = (set, ex) => variantOf(ex, set.v).id;
+
+export function defaultExercise(name, day, sets, step, muscles, variants = []) {
+  const list = variants.length ? variants : [[name]];
+  return { id: uid("ex"), name, day, sets, step, startWeight: 0, muscles, rotation: "last", variants: list.map(([n, w]) => makeVariant(n, w || 0)) };
+}
+
+// ---------- недели и слоты ----------
+
+// Неделя это три тренировки и день кардио, а не семь дней: слот (неделя, день) ждёт своей очереди.
+export function weekById(state, weekId) {
   for (let cycleIdx = 0; cycleIdx < state.cycles.length; cycleIdx++) {
     const cycle = state.cycles[cycleIdx];
-    const day = diffDays(cycle.start, date);
-    if (day >= 0 && day < cycle.weeks.length * 7) return { cycle, cycleIdx, weekIdx: Math.floor(day / 7) };
+    const weekIdx = cycle.weeks.findIndex((w) => w.id === weekId);
+    if (weekIdx >= 0) return { cycle, cycleIdx, week: cycle.weeks[weekIdx], weekIdx };
   }
   return null;
 }
 
-// Достраивает циклы подряд, пока дата не попадёт в один из них.
-export function ensureCycles(state, date) {
-  let last = state.cycles[state.cycles.length - 1];
-  while (last && diffDays(cycleEnd(last), date) >= 0) {
-    last = makeCycle(cycleEnd(last), state.settings.weeks, state.settings.deload);
-    state.cycles.push(last);
-  }
+export const weekNo = (loc) => loc.weekIdx + 1;
+export const dayById = (state, dayId) => state.days.find((d) => d.id === dayId);
+
+// Дни, из которых состоит неделя плана: кардио входит, только если оно включено
+export const slotDays = (state) => state.days.filter((d) => d.kind !== "cardio" || state.settings.cardio);
+
+// Тренировка слота: записанная, с хотя бы одним подходом или отметкой кардио.
+export function findSession(state, weekId, day) {
+  return state.sessions.find((s) => s.week === weekId && s.day === day && sessionHasData(s)) || null;
+}
+
+export function isSkipped(state, weekId, day) {
+  return state.skips.some((s) => s.week === weekId && s.day === day);
+}
+
+export function slotStatus(state, weekId, day) {
+  if (findSession(state, weekId, day)) return "done";
+  const info = dayById(state, day);
+  if (isSkipped(state, weekId, day) || (info?.kind === "workout" && !exercisesOf(state, day).length)) return "skipped";
+  return "open";
+}
+
+export function allSlots(state) {
+  const out = [];
+  state.cycles.forEach((cycle, cycleIdx) => {
+    cycle.weeks.forEach((week, weekIdx) => {
+      for (const day of slotDays(state)) out.push({ cycle, cycleIdx, week, weekIdx, weekId: week.id, day: day.id, kind: day.kind, status: slotStatus(state, week.id, day.id) });
+    });
+  });
+  return out;
+}
+
+export function slotOrder(state, weekId, day) {
+  return allSlots(state).findIndex((s) => s.weekId === weekId && s.day === day);
+}
+
+// Первая непройденная и непропущенная тренировка. Все закрыты: null.
+export function currentSlot(state) {
+  return allSlots(state).find((s) => s.status === "open") || null;
+}
+
+// Добавляет цикл, когда в последнем не осталось открытых тренировок.
+export function ensureCycles(state, today) {
+  if (!currentSlot(state)) state.cycles.push(makeCycle(today, state.settings.weeks, state.settings.deload));
   return state;
 }
 
-// Повторить неделю: её копия встаёт следующей, остальные сдвигаются, цикл длинится на неделю.
-export function repeatWeek(cycle, weekIdx) {
-  cycle.weeks.splice(weekIdx + 1, 0, { ...cycle.weeks[weekIdx] });
+export function skipSlot(state, weekId, day, date) {
+  if (slotStatus(state, weekId, day) !== "open") return false;
+  state.skips.push({ week: weekId, day, date });
+  return true;
 }
 
-// Убрать разгрузку: цикл кончается раньше, следующий начнётся сразу.
-export function skipDeload(cycle) {
-  const last = cycle.weeks.length - 1;
-  if (cycle.weeks[last].kind === "deload") cycle.weeks.pop();
+export function unskipSlot(state, weekId, day) {
+  const i = state.skips.findIndex((s) => s.week === weekId && s.day === day);
+  if (i < 0) return false;
+  state.skips.splice(i, 1);
+  return true;
 }
 
-export function setsIn(session, exId) {
-  return session?.sets?.[exId] || [];
+// Пропустить все оставшиеся тренировки недели.
+export function skipWeek(state, weekId, date) {
+  for (const day of slotDays(state)) skipSlot(state, weekId, day.id, date);
 }
 
-export const liveSets = (sets) => sets.filter((s) => s.r > 0);
-
-// Рабочий вес тренировки: самый тяжёлый записанный подход.
-export const weightOf = (sets) => Math.max(...liveSets(sets).map((s) => s.w));
-
-export const sessionHasData = (session) => Object.values(session.sets).some((sets) => liveSets(sets).length);
-
-export function findSession(state, date, day) {
-  return state.sessions.find((s) => s.date === date && s.day === day) || null;
+// Неделя снова попадает в план после текущей; записанное остаётся на своих местах.
+export function repeatWeek(state, weekId) {
+  const loc = weekById(state, weekId);
+  if (!loc) return null;
+  const copy = { ...loc.week, id: uid("w") };
+  loc.cycle.weeks.splice(loc.weekIdx + 1, 0, copy);
+  return copy;
 }
 
-// Все тренировки упражнения в неделях нагрузки строго до даты, по возрастанию.
-export function loadingHistory(state, exId, beforeISO) {
+// ---------- расписание ----------
+
+// Ближайший день, в который тренируешься по настройкам; strict значит строго после from.
+export function nextTrainingDay(state, from, strict = false) {
+  let d = strict ? addDays(from, 1) : from;
+  while (state.settings.weekendsOff && isWeekend(d)) d = addDays(d, 1);
+  return d;
+}
+
+// Сколько суток прошло с последней записанной тренировки.
+export function daysSinceLast(state, date) {
+  let last = null;
+  for (const s of state.sessions) if (sessionHasData(s) && s.date <= date && (!last || s.date > last)) last = s.date;
+  return last ? diffDays(last, date) : null;
+}
+
+// Прогноз дат открытых тренировок: следующая попадает на ближайший тренировочный день после последней записи.
+export function forecast(state, from) {
+  let d = nextTrainingDay(state, from, daysSinceLast(state, from) === 0);
+  return allSlots(state)
+    .filter((s) => s.status === "open")
+    .map((s) => {
+      const slot = { ...s, date: d };
+      d = nextTrainingDay(state, d, true);
+      return slot;
+    });
+}
+
+// ---------- прогрессия ----------
+
+// Тренировки варианта упражнения в неделях нагрузки строго до слота, по порядку плана.
+export function loadingHistory(state, exId, before, variantId) {
+  const ex = state.exercises[exId];
+  if (!ex) return [];
+  const limit = before ? slotOrder(state, before.weekId, before.day) : Infinity;
   const out = [];
   for (const session of state.sessions) {
-    if (beforeISO && session.date >= beforeISO) continue;
     const sets = liveSets(setsIn(session, exId));
     if (!sets.length) continue;
-    const loc = locate(state, session.date);
-    if (!loc || loc.cycle.weeks[loc.weekIdx].kind !== "load") continue;
-    out.push({ session, sets, range: rangeOf(loc.cycle.weeks[loc.weekIdx]) });
+    const loc = weekById(state, session.week);
+    if (!loc || loc.week.kind !== "load") continue;
+    const order = slotOrder(state, session.week, session.day);
+    if (order >= limit) continue;
+    const own = variantId ? sets.filter((s) => variantIdOf(s, ex) === variantId) : sets;
+    if (!own.length) continue;
+    out.push({ session, sets: own, range: rangeOf(loc.week), order });
   }
-  return out.sort((a, b) => (a.session.date < b.session.date ? -1 : a.session.date > b.session.date ? 1 : 0));
+  return out.sort((a, b) => a.order - b.order || (a.session.date < b.session.date ? -1 : 1));
+}
+
+// Когда упражнение делали в последний раз, любым вариантом: от этого считается перерыв мышцы.
+export function lastDone(state, exId, before) {
+  return loadingHistory(state, exId, before, null).at(-1) || null;
 }
 
 // Двойная прогрессия: верх диапазона во всех подходах, диапазон или ниже нижней границы.
@@ -168,66 +287,67 @@ export function missStreak(history) {
   return streak;
 }
 
-// Цель упражнения на дату: подходы, диапазон повторов и вес.
-export function targetFor(state, ex, date) {
-  const loc = locate(state, date);
-  if (!loc) return null;
-  const week = loc.cycle.weeks[loc.weekIdx];
-  const range = rangeOf(week);
-  const history = loadingHistory(state, ex.id, date);
-  const base = { range, step: ex.step, weekIdx: loc.weekIdx, weekNo: loc.weekIdx + 1, totalWeeks: loc.cycle.weeks.length };
-  const last = history.at(-1);
+// Поправка на перерыв: 0 без перерыва, 1 от BREAK.days суток, 2 от BREAK.longDays.
+export const breakLevel = (gapDays) => (gapDays == null || gapDays < BREAK.days ? 0 : gapDays < BREAK.longDays ? 1 : 2);
 
-  if (week.kind === "deload") {
-    const from = last ? weightOf(last.sets) : ex.startWeight;
-    return { ...base, kind: "deload", sets: Math.max(1, Math.ceil(ex.sets * DELOAD.sets)), weight: from ? floorStep(from * DELOAD.weight, ex.step) : null };
+// Какой вариант предложить в слоте: последний выполнявшийся или следующий по кругу.
+export function proposedVariant(state, ex, weekId, day) {
+  if (ex.variants.length === 1) return ex.variants[0];
+  const last = lastDone(state, ex.id, { weekId, day });
+  if (!last) return ex.variants[0];
+  const used = variantOf(ex, last.sets.at(-1).v);
+  if (ex.rotation !== "alternate") return used;
+  return ex.variants[(ex.variants.indexOf(used) + 1) % ex.variants.length];
+}
+
+// Цель варианта упражнения в слоте на дату: подходы, диапазон повторов и вес.
+export function targetFor(state, ex, weekId, day, date, variantId) {
+  const loc = weekById(state, weekId);
+  if (!loc) return null;
+  const variant = variantOf(ex, variantId);
+  const range = rangeOf(loc.week);
+  const before = { weekId, day };
+  const history = loadingHistory(state, ex.id, before, variant.id);
+  const base = { range, step: ex.step, weekId, weekIdx: loc.weekIdx, weekNo: loc.weekIdx + 1, totalWeeks: loc.cycle.weeks.length, cycleIdx: loc.cycleIdx, variantId: variant.id, variantName: variant.name };
+  const last = history.at(-1);
+  const done = lastDone(state, ex.id, before); // перерыв мышцы считают по любому варианту
+  const gap = done ? diffDays(done.session.date, date) : null;
+  const brk = breakLevel(gap);
+
+  if (loc.week.kind === "deload") {
+    const from = last ? weightOf(last.sets) : variant.startWeight;
+    return { ...base, kind: "deload", sets: Math.max(1, Math.ceil(ex.sets * DELOAD.sets)), weight: from ? floorStep(from * DELOAD.weight, ex.step) : null, gap, brk: 0 };
   }
 
-  let weight = ex.startWeight || null;
+  let weight = variant.startWeight || null;
   let note = "start";
   if (last) {
     const w = weightOf(last.sets);
     const status = evaluate(last.sets, last.range);
     note = status;
-    if (status === "up") weight = round1(w + ex.step);
+    if (status === "up") weight = brk ? w : round1(w + ex.step); // после перерыва прибавку откладываем
     else if (status === "miss" && missStreak(history) >= BACKOFF_AFTER) weight = floorStep(w * BACKOFF, ex.step);
     else weight = w;
+    if (brk === 2) weight = floorStep(weight * BREAK.weight, ex.step); // долгий перерыв: вес минус 10%
   }
-  return { ...base, kind: "load", sets: ex.sets, weight, note };
+  return { ...base, kind: "load", sets: Math.max(1, ex.sets - (brk ? BREAK.sets : 0)), weight, note, gap, brk };
 }
 
-// Оценка записанной тренировки: статус, счётчик неудач и цель на следующую неделю.
-export function judge(state, ex, date, sets) {
-  const loc = locate(state, date);
+// Оценка записанной тренировки: статус, счётчик неудач и вес на следующую тренировку без учёта перерыва.
+export function judge(state, ex, weekId, day, sets) {
+  const loc = weekById(state, weekId);
   if (!loc) return null;
-  const week = loc.cycle.weeks[loc.weekIdx];
-  const following = addDays(mondayOf(date), 7);
-  ensureCycles(state, following); // цель нужна и на первой неделе нового цикла
-  if (week.kind === "deload") return { status: "deload", streak: 0, next: targetFor(state, ex, following) };
-  const range = rangeOf(week);
+  if (loc.week.kind === "deload") return { status: "deload", streak: 0, nextWeight: null };
+  const range = rangeOf(loc.week);
   const status = evaluate(sets, range);
-  const history = loadingHistory(state, ex.id, date);
-  return { status, streak: status === "miss" ? missStreak([...history, { sets, range }]) : 0, next: targetFor(state, ex, following) };
-}
-
-// Какой день следующий по ротации: после последней записанной тренировки не позже даты.
-export function nextDayId(state, date) {
-  const order = state.days.map((d) => d.id);
-  let last = null;
-  for (const s of state.sessions) if (s.date <= date && sessionHasData(s)) last = s;
-  return last ? order[(order.indexOf(last.day) + 1) % order.length] : order[0];
-}
-
-export function exercisesOf(state, dayId) {
-  return state.days.find((d) => d.id === dayId)?.exercises.map((id) => state.exercises[id]).filter(Boolean) || [];
-}
-
-export function exercisesOn(state, date) {
-  const loc = locate(state, date);
-  if (!loc) return [];
-  const from = addDays(loc.cycle.start, loc.weekIdx * 7);
-  const to = addDays(from, 7);
-  return state.sessions.filter((s) => s.date >= from && s.date < to);
+  const variant = sets.length ? variantIdOf(sets[0], ex) : null;
+  const history = loadingHistory(state, ex.id, { weekId, day }, variant);
+  const streak = status === "miss" ? missStreak([...history, { sets, range }]) : 0;
+  const w = weightOf(sets);
+  let nextWeight = w;
+  if (status === "up") nextWeight = round1(w + ex.step);
+  else if (streak >= BACKOFF_AFTER) nextWeight = floorStep(w * BACKOFF, ex.step);
+  return { status, streak, nextWeight };
 }
 
 // Формула Эпли: расчётный максимум одного повторения из веса и повторов.
@@ -235,16 +355,15 @@ export function epley(weight, reps) {
   return weight ? round1(weight * (1 + reps / 30)) : 0;
 }
 
-// История упражнения по тренировкам в неделях нагрузки: лучший подход, расчётный 1ПМ, объём.
-export function progressOf(state, exId) {
-  return loadingHistory(state, exId).map(({ session, sets }) => {
-    const live = liveSets(sets);
-    const best = live.reduce((a, b) => (epley(b.w, b.r) > epley(a.w, a.r) ? b : a));
-    return { date: session.date, sets: live, best, e1rm: epley(best.w, best.r), volume: round1(live.reduce((sum, s) => sum + s.w * s.r, 0)) };
+// История варианта по тренировкам в неделях нагрузки: лучший подход, расчётный 1ПМ, объём.
+export function progressOf(state, exId, variantId) {
+  return loadingHistory(state, exId, null, variantId).map(({ session, sets }) => {
+    const best = sets.reduce((a, b) => (epley(b.w, b.r) > epley(a.w, a.r) ? b : a));
+    return { date: session.date, sets, best, e1rm: epley(best.w, best.r), volume: round1(sets.reduce((sum, s) => sum + s.w * s.r, 0)) };
   });
 }
 
-// Прямые подходы на каждую мышцу за неделю с понедельника.
+// Прямые подходы на каждую мышцу за календарную неделю с понедельника.
 export function weeklyMuscleSets(state, date) {
   const from = mondayOf(date);
   const to = addDays(from, 7);
@@ -259,40 +378,67 @@ export function weeklyMuscleSets(state, date) {
   return counts;
 }
 
-let counter = 0;
-export function uid(prefix = "id") {
-  return `${prefix}${Date.now().toString(36)}${(counter++).toString(36)}`;
-}
+// Стартовый шаблон под сплит пользователя: грудь и бицепс, спина и трицепс, ноги с упором на квадрицепс.
+const TEMPLATE = [
+  ["Отжимания от брусьев с весом", "chest", 3, 2.5, ["chest", "triceps", "delts"]],
+  ["Тренажёр, имитирующий брусья", "chest", 3, 2.5, ["chest", "triceps", "delts"]],
+  ["Бабочка с согнутыми руками", "chest", 3, 2.5, ["chest"]],
+  ["Жим в тренажёре", "chest", 3, 2.5, ["chest", "triceps", "delts"]],
+  ["Бицепс", "chest", 3, 2, ["biceps"], [["По одной руке"], ["В тренажёре"]]],
+  ["Тяга Т-грифа", "back", 3, 2.5, ["back"]],
+  ["Тяга в тренажёре", "back", 3, 2.5, ["back"]],
+  ["Подтягивания с весом", "back", 3, 2.5, ["back", "biceps"]],
+  ["Трицепс, разгибания из-за головы", "back", 3, 2.5, ["triceps"]],
+  ["Трицепс, разгибания в Смите из-за головы", "back", 3, 2.5, ["triceps"]],
+  ["Разгибания ног", "legs", 3, 2.5, ["quads"]],
+  ["Присед в гаке", "legs", 3, 5, ["quads", "glutes"]],
+  ["Икры", "legs", 4, 2.5, ["calves"]],
+  ["Бицепс бедра", "legs", 3, 2.5, ["hamstrings"], [["Сгибания ног"], ["Сгибания по одной ноге"], ["Ягодичный мостик"]]],
+];
 
-export function defaultExercise(name, day, sets, step, muscles) {
-  return { id: uid("ex"), name, day, sets, step, startWeight: 0, muscles };
-}
-
-// Стартовый шаблон под сплит грудь-бицепс, спина-трицепс, ноги. Веса пользователь ставит сам.
 export function makeState({ today }) {
-  const start = mondayOf(today);
-  const template = [
-    ["Жим штанги лёжа", "chest", 3, 2.5, ["chest", "triceps", "delts"]],
-    ["Жим гантелей на наклонной", "chest", 3, 2, ["chest", "delts"]],
-    ["Сведение в кроссовере", "chest", 3, 2.5, ["chest"]],
-    ["Подъём штанги на бицепс", "chest", 3, 2.5, ["biceps"]],
-    ["Молотки с гантелями", "chest", 3, 2, ["biceps", "forearms"]],
-    ["Подтягивания или тяга верхнего блока", "back", 3, 2.5, ["back", "biceps"]],
-    ["Тяга штанги в наклоне", "back", 3, 2.5, ["back"]],
-    ["Тяга горизонтального блока", "back", 3, 2.5, ["back"]],
-    ["Жим узким хватом", "back", 3, 2.5, ["triceps", "chest", "delts"]],
-    ["Разгибания на блоке", "back", 3, 2.5, ["triceps"]],
-    ["Приседания со штангой", "legs", 3, 2.5, ["quads", "glutes"]],
-    ["Румынская тяга", "legs", 3, 2.5, ["hamstrings", "glutes"]],
-    ["Жим ногами", "legs", 3, 5, ["quads", "glutes"]],
-    ["Подъёмы на носки", "legs", 4, 2.5, ["calves"]],
-  ];
   const exercises = {};
   const days = DAYS.map((d) => ({ ...d, exercises: [] }));
-  for (const [name, day, sets, step, muscles] of template) {
-    const ex = defaultExercise(name, day, sets, step, muscles);
+  for (const [name, day, sets, step, muscles, variants] of TEMPLATE) {
+    const ex = defaultExercise(name, day, sets, step, muscles, variants);
     exercises[ex.id] = ex;
     days.find((d) => d.id === day).exercises.push(ex.id);
   }
-  return { v: 1, settings: { weeks: 4, deload: true }, days, exercises, cycles: [makeCycle(start, 4, true)], sessions: [] };
+  return { v: 3, settings: { weeks: 4, deload: true, cardio: true, weekendsOff: true }, days, exercises, cycles: [makeCycle(today, 4, true)], sessions: [], skips: [] };
+}
+
+// Приводит данные к текущей форме. В первой версии недели считались по календарю, во второй не было
+// кардио и вариантов: тренировки получают недели по дате, варианты и дни кардио дополняются на месте.
+export function migrate(state, today) {
+  const fromV1 = state.v !== 2 && state.v !== 3;
+  state.skips = Array.isArray(state.skips) ? state.skips : [];
+  for (const cycle of state.cycles) {
+    cycle.id ||= uid("c");
+    if (fromV1) cycle.start = mondayOf(cycle.start);
+    for (const week of cycle.weeks) week.id ||= uid("w");
+  }
+  for (const s of state.sessions) {
+    if (s.week) continue;
+    for (const cycle of state.cycles) {
+      const day = diffDays(cycle.start, s.date);
+      const week = cycle.weeks[Math.floor(day / 7)];
+      if (day >= 0 && week) { s.week = week.id; break; }
+    }
+  }
+  state.sessions = state.sessions.filter((s) => s.week && sessionHasData(s));
+  if (state.v !== 3) {
+    const cur = currentSlot(state); // считаем до добавления дня кардио
+    state.settings.cardio ??= true;
+    state.settings.weekendsOff ??= true;
+    for (const ex of Object.values(state.exercises)) {
+      if (!ex.variants?.length) ex.variants = [makeVariant(ex.name, ex.startWeight || 0)];
+      ex.rotation ||= "last";
+      for (const s of state.sessions) for (const set of setsIn(s, ex.id)) if (!set.v) set.v = ex.variants[0].id;
+    }
+    if (!dayById(state, "cardio")) state.days.push({ ...DAYS[3], exercises: [] });
+    // кардио-дни до текущей тренировки уже прошли: отмечаем их пропущенными, чтобы план не вернулся назад
+    if (cur) for (const s of allSlots(state)) if (s.day === "cardio" && slotOrder(state, s.weekId, s.day) < slotOrder(state, cur.weekId, cur.day)) skipSlot(state, s.weekId, s.day, today);
+    state.v = 3;
+  }
+  return ensureCycles(state, today);
 }
