@@ -463,8 +463,8 @@ export function weeklyMuscleSets(state, date) {
   return counts;
 }
 
-// Стартовый шаблон под сплит пользователя: грудь и бицепс, спина и трицепс, ноги. День ног чередуется по циклам:
-// в нечётных упор на квадрицепс и одно упражнение на бицепс бедра, в чётных наоборот.
+// Стартовый шаблон под сплит пользователя: грудь и бицепс, спина и трицепс, ноги. День ног одинаков в каждом
+// цикле: и квадрицепс, и бицепс бедра получают объём каждую неделю, потому что мышца растёт от недельного объёма.
 const TEMPLATE = [
   ["Отжимания от брусьев с весом", "chest", 3, 2.5, ["chest", "triceps", "delts"]],
   ["Тренажёр, имитирующий брусья", "chest", 3, 2.5, ["chest", "triceps", "delts"]],
@@ -476,32 +476,73 @@ const TEMPLATE = [
   ["Подтягивания с весом", "back", 3, 2.5, ["back", "biceps"]],
   ["Трицепс, разгибания из-за головы", "back", 3, 2.5, ["triceps"]],
   ["Трицепс, разгибания в Смите из-за головы", "back", 3, 2.5, ["triceps"]],
-  ["Сгибания ног", "legs", 3, 2.5, ["hamstrings"], [["Двумя ногами"], ["По одной ноге"]], "even"],
-  ["Ягодичный мостик", "legs", 3, 5, ["glutes", "hamstrings"], [], "even"],
   ["Разгибания ног", "legs", 3, 2.5, ["quads"]],
-  ["Присед в гаке", "legs", 3, 5, ["quads", "glutes"], [], "odd"],
+  ["Присед в гаке", "legs", 4, 5, ["quads", "glutes"]],
+  ["Сгибания ног", "legs", 4, 2.5, ["hamstrings"], [["Двумя ногами"], ["По одной ноге"]]],
+  ["Ягодичный мостик", "legs", 3, 5, ["glutes", "hamstrings"]],
   ["Икры", "legs", 4, 2.5, ["calves"]],
-  ["Бицепс бедра", "legs", 3, 2.5, ["hamstrings"], [["Сгибания ног"], ["Сгибания по одной ноге"], ["Ягодичный мостик"]], "odd"],
 ];
-// День ног прежних версий: если он не тронут, миграция включает в нём чередование по циклам
-const LEGS_V3 = ["Разгибания ног", "Присед в гаке", "Икры", "Бицепс бедра"];
+const LEGS = TEMPLATE.filter((t) => t[1] === "legs");
 
 export function makeState({ today }) {
   const exercises = {};
   const days = DAYS.map((d) => ({ ...d, exercises: [] }));
-  for (const [name, day, sets, step, muscles, variants, cycles] of TEMPLATE) {
-    const ex = defaultExercise(name, day, sets, step, muscles, variants, cycles);
+  for (const t of TEMPLATE) {
+    const ex = defaultExercise(...t);
     exercises[ex.id] = ex;
-    days.find((d) => d.id === day).exercises.push(ex.id);
+    days.find((d) => d.id === ex.day).exercises.push(ex.id);
   }
-  return { v: 4, settings: { weeks: 4, deload: true, cardio: true, weekendsOff: true }, days, exercises, cycles: [makeCycle(today, 4, true)], sessions: [], skips: [] };
+  return { v: 5, settings: { weeks: 4, deload: true, cardio: true, weekendsOff: true }, days, exercises, cycles: [makeCycle(today, 4, true)], sessions: [], skips: [] };
+}
+
+// День ног прежних версий: с одним упражнением на бицепс бедра (третья) или с чередованием сторон по циклам (четвёртая).
+// Если он не тронут, приводится к текущему шаблону, а записи «бицепса бедра» уходят в сгибания ног и ягодичный мостик
+// по названию варианта, так что история и стартовые веса не теряются.
+const LEGS_OLD = [
+  ["Разгибания ног", "Присед в гаке", "Икры", "Бицепс бедра"],
+  ["Сгибания ног", "Ягодичный мостик", "Разгибания ног", "Присед в гаке", "Икры", "Бицепс бедра"],
+];
+
+function balanceLegs(state) {
+  const legs = dayById(state, "legs");
+  const list = exercisesOf(state, "legs");
+  const names = list.map((ex) => ex.name);
+  if (!legs || !LEGS_OLD.some((old) => old.join("|") === names.join("|"))) return;
+  const by = (name) => list.find((ex) => ex.name === name);
+  const ham = by("Бицепс бедра");
+  const keep = LEGS.map(([name]) => by(name) || defaultExercise(...LEGS.find((t) => t[0] === name)));
+  const [, , curls, bridge] = keep;
+  // настройки сохраняются, кроме подходов по прежнему умолчанию: гак и сгибания получают по четыре, как в шаблоне
+  for (const ex of keep) if (ex.sets === 3) ex.sets = LEGS.find((t) => t[0] === ex.name)[2];
+  if (!by("Сгибания ног")) curls.step = ham.step; // новое упражнение наследует шаг прежнего
+  const to = { "Сгибания ног": [curls, 0], "Сгибания по одной ноге": [curls, 1], "Ягодичный мостик": [bridge, 0] };
+  let clean = true;
+  for (const s of state.sessions) {
+    const sets = setsIn(s, ham.id);
+    if (!sets.length) continue;
+    const slot = to[variantOf(ham, sets[0].v).name];
+    if (!slot || setsIn(s, slot[0].id).length) { clean = false; continue; } // незнакомый вариант или уже записано это упражнение: остаётся как было
+    s.sets[slot[0].id] = sets.map((set) => ({ ...set, v: slot[0].variants[slot[1]].id }));
+    delete s.sets[ham.id];
+  }
+  for (const [name, [ex, i]] of Object.entries(to)) {
+    const from = ham.variants.find((x) => x.name === name);
+    if (from && !ex.variants[i].startWeight) ex.variants[i].startWeight = from.startWeight || 0;
+  }
+  if (clean) delete state.exercises[ham.id];
+  for (const ex of keep) {
+    ex.cycles = "all";
+    state.exercises[ex.id] = ex;
+  }
+  legs.exercises = [...keep.map((ex) => ex.id), ...(clean ? [] : [ham.id])];
+  state.sessions = state.sessions.filter(sessionHasData);
 }
 
 // Приводит данные к текущей форме. В первой версии недели считались по календарю, во второй не было
 // кардио и вариантов: тренировки получают недели по дате, варианты и дни кардио дополняются на месте.
-// В третьей не было чередования по циклам: у упражнений появляется поле циклов, день ног шаблона чередуется.
+// В третьей не было поля циклов у упражнений, в четвёртой день ног чередовался по циклам: теперь он сбалансирован.
 export function migrate(state, today) {
-  const fromV1 = ![2, 3, 4].includes(state.v);
+  const fromV1 = ![2, 3, 4, 5].includes(state.v);
   state.skips = Array.isArray(state.skips) ? state.skips : [];
   for (const cycle of state.cycles) {
     cycle.id ||= uid("c");
@@ -517,7 +558,7 @@ export function migrate(state, today) {
     }
   }
   state.sessions = state.sessions.filter((s) => s.week && sessionHasData(s));
-  if (state.v !== 3 && state.v !== 4) {
+  if (![3, 4, 5].includes(state.v)) {
     const cur = currentSlot(state); // считаем до добавления дня кардио
     state.settings.cardio ??= true;
     state.settings.weekendsOff ??= true;
@@ -533,16 +574,11 @@ export function migrate(state, today) {
   }
   if (state.v !== 4) {
     for (const ex of Object.values(state.exercises)) ex.cycles = CYCLE_SETS.some((c) => c.id === ex.cycles) ? ex.cycles : "all";
-    const legs = dayById(state, "legs");
-    const list = exercisesOf(state, "legs");
-    if (list.length === LEGS_V3.length && list.every((ex, i) => ex.name === LEGS_V3[i])) {
-      list[1].cycles = "odd"; // присед в гаке: день на квадрицепс
-      list[3].cycles = "odd"; // единственное упражнение на бицепс бедра в день на квадрицепс
-      const added = TEMPLATE.filter((t) => t[1] === "legs" && t[6] === "even").map(([name, day, sets, step, muscles, variants, cycles]) => defaultExercise(name, day, sets, step, muscles, variants, cycles));
-      for (const ex of added) state.exercises[ex.id] = ex;
-      legs.exercises = [...added.map((ex) => ex.id), ...legs.exercises];
-    }
     state.v = 4;
+  }
+  if (state.v !== 5) {
+    balanceLegs(state);
+    state.v = 5;
   }
   return ensureCycles(state, today);
 }
