@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   addDays, mondayOf, diffDays, isWeekend, makeCycle, rangeOf, weekById, allSlots, currentSlot, ensureCycles, slotStatus, findSession,
   skipSlot, unskipSlot, skipWeek, repeatWeek, targetFor, judge, evaluate, missStreak, breakLevel, daysSinceLast, nextTrainingDay, forecast,
-  proposedVariant, weeklyMuscleSets, epley, progressOf, makeState, makeVariant, migrate, loadingHistory,
+  proposedVariant, weeklyMuscleSets, epley, progressOf, makeState, makeVariant, migrate, loadingHistory, exercisesOf, inCycle, hasCycleSplit,
 } from "../js/engine.js";
 
 const MON = "2026-01-05"; // понедельник
@@ -15,7 +15,7 @@ function fresh() {
 }
 
 const W = (state, i, cycle = 0) => state.cycles[cycle].weeks[i].id; // неделя цикла по номеру (с нуля)
-const EX = (state, day, i = 0) => state.exercises[state.days.find((d) => d.id === day).exercises[i]];
+const EX = (state, day, i = 0, cycleIdx = 0) => exercisesOf(state, day, cycleIdx)[i]; // упражнение дня так, как оно стоит в цикле
 const at = (slot) => `${slot.weekId}/${slot.day}`;
 const chest = (state) => EX(state, "chest").id;
 const sets = (state, weekId, day, exId) => findSession(state, weekId, day).sets[exId];
@@ -260,23 +260,39 @@ test("подходы на мышцу за неделю и прогресс уп�
   assert.equal(epley(0, 5), 0);
 });
 
+// День ног, какой был до чередования по циклам: четыре упражнения по порядку
+function oldLegs(state) {
+  const byName = (n) => Object.values(state.exercises).find((x) => x.day === "legs" && x.name === n);
+  const keep = ["Разгибания ног", "Присед в гаке", "Икры", "Бицепс бедра"].map(byName);
+  for (const ex of Object.values(state.exercises)) if (ex.day === "legs" && !keep.includes(ex)) delete state.exercises[ex.id];
+  state.days.find((d) => d.id === "legs").exercises = keep.map((ex) => ex.id);
+  return keep;
+}
+
 test("миграция с первой версии: календарные недели получают тренировки по дате", () => {
   const s = fresh();
   log(s, W(s, 0), "chest", chest(s), [10, 10, 10], 60, addDays(MON, 8)); // вторая календарная неделя
+  const legs = oldLegs(s);
   const old = {
     ...s, v: 1, skips: undefined, settings: { weeks: 4, deload: true }, days: s.days.filter((d) => d.kind !== "cardio"),
     cycles: s.cycles.map((c) => ({ ...c, id: undefined, start: MON, weeks: c.weeks.map(({ rep, kind }) => (kind === "deload" ? { kind } : { kind, rep })) })),
     sessions: s.sessions.map(({ week, ...rest }) => ({ ...rest, sets: Object.fromEntries(Object.entries(rest.sets).map(([k, list]) => [k, list.map(({ v, ...set }) => set)])) })),
-    exercises: Object.fromEntries(Object.entries(s.exercises).map(([k, { variants, rotation, ...rest }]) => [k, rest])),
+    exercises: Object.fromEntries(Object.entries(s.exercises).map(([k, { variants, rotation, cycles, ...rest }]) => [k, rest])),
   };
   migrate(old, addDays(MON, 8));
-  assert.equal(old.v, 3);
+  assert.equal(old.v, 4);
   assert.equal(old.sessions[0].week, old.cycles[0].weeks[1].id);
   assert.ok(old.days.some((d) => d.id === "cardio"));
   assert.equal(old.exercises[chest(old)].variants.length, 1);
   assert.equal(old.sessions[0].sets[chest(old)][0].v, old.exercises[chest(old)].variants[0].id);
   assert.equal(currentSlot(old).day, "chest"); // первая неделя не сделана, план ждёт
   assert.deepEqual(old.skips, []);
+  // день ног не тронут: включается чередование по циклам, записи на месте
+  assert.equal(old.exercises[legs[1].id].cycles, "odd");
+  assert.equal(old.exercises[legs[3].id].cycles, "odd");
+  assert.deepEqual(exercisesOf(old, "legs", 0).map((x) => x.name), ["Разгибания ног", "Присед в гаке", "Икры", "Бицепс бедра"]);
+  assert.deepEqual(exercisesOf(old, "legs", 1).map((x) => x.name), ["Сгибания ног", "Ягодичный мостик", "Разгибания ног", "Икры"]);
+  assert.equal(old.exercises[chest(old)].cycles, "all");
 });
 
 test("миграция со второй версии: варианты, кардио и выходные появляются, план не возвращается назад", () => {
@@ -289,7 +305,8 @@ test("миграция со второй версии: варианты, кар�
   };
   assert.equal(at(currentSlot(old)), `${W(s, 1)}/back`);
   migrate(old, addDays(MON, 5));
-  assert.equal(old.v, 3);
+  assert.equal(old.v, 4);
+  assert.deepEqual(exercisesOf(old, "legs", 1).map((x) => x.name), ["Сгибания ног", "Ягодичный мостик", "Разгибания ног", "Икры"]);
   assert.deepEqual([old.settings.cardio, old.settings.weekendsOff], [true, true]);
   assert.ok(old.days.some((d) => d.id === "cardio"));
   assert.equal(old.exercises[chest(old)].variants[0].startWeight, 60);
@@ -297,4 +314,43 @@ test("миграция со второй версии: варианты, кар�
   assert.equal(at(currentSlot(old)), `${W(s, 1)}/back`); // текущая тренировка та же
   assert.deepEqual(old.skips.map((x) => x.day), ["cardio"]); // кардио нулевой недели уже позади
   assert.equal(makeVariant("x").name, "x");
+});
+
+test("день чередуется по циклам: нечётные на квадрицепс, чётные на бицепс бедра", () => {
+  const s = fresh();
+  assert.equal(s.v, 4);
+  assert.deepEqual(exercisesOf(s, "legs", 0).map((x) => x.name), ["Разгибания ног", "Присед в гаке", "Икры", "Бицепс бедра"]);
+  assert.deepEqual(exercisesOf(s, "legs", 1).map((x) => x.name), ["Сгибания ног", "Ягодичный мостик", "Разгибания ног", "Икры"]);
+  assert.equal(exercisesOf(s, "legs").length, 6); // без цикла: все, например для настроек и прогресса
+  assert.deepEqual(exercisesOf(s, "chest", 1).map((x) => x.name), exercisesOf(s, "chest", 0).map((x) => x.name));
+  assert.ok(hasCycleSplit(s));
+  assert.deepEqual([0, 1, 2, 3].map((i) => inCycle({ cycles: "even" }, i)), [false, true, false, true]);
+  assert.ok(inCycle({}, 5) && inCycle({ cycles: "all" }, 5));
+});
+
+test("если в этом цикле у дня нет упражнений, план проходит его мимо", () => {
+  const s = fresh();
+  for (const ex of exercisesOf(s, "legs")) ex.cycles = "odd"; // в чётных циклах дня ног нет
+  s.cycles.push(makeCycle(addDays(MON, 35), 4, true));
+  assert.equal(slotStatus(s, W(s, 0), "legs"), "open");
+  assert.deepEqual(["chest", "legs", "cardio"].map((d) => slotStatus(s, W(s, 0, 1), d)), ["open", "skipped", "open"]);
+  assert.deepEqual(allSlots(s).filter((x) => x.cycleIdx === 1 && x.day === "legs").map((x) => x.status), Array(5).fill("skipped"));
+  // запись в такой день всё равно возможна и остаётся записью
+  log(s, W(s, 0, 1), "legs", EX(s, "legs", 0).id, [10, 10, 10]);
+  assert.equal(slotStatus(s, W(s, 0, 1), "legs"), "done");
+});
+
+test("миграция с третьей версии: тронутый день ног не переписывается", () => {
+  const s = fresh();
+  const legs = oldLegs(s);
+  legs[0].name = "Разгибания ног в тренажёре"; // пользователь переименовал
+  log(s, W(s, 0), "legs", legs[0].id, [10, 10, 10], 45);
+  const old = { ...s, v: 3, exercises: Object.fromEntries(Object.entries(s.exercises).map(([k, { cycles, ...rest }]) => [k, rest])) };
+  migrate(old, MON);
+  assert.equal(old.v, 4);
+  assert.deepEqual(exercisesOf(old, "legs").map((x) => [x.name, x.cycles]), [
+    ["Разгибания ног в тренажёре", "all"], ["Присед в гаке", "all"], ["Икры", "all"], ["Бицепс бедра", "all"],
+  ]);
+  assert.equal(findSession(old, W(old, 0), "legs").sets[legs[0].id].length, 3);
+  assert.equal(slotStatus(old, W(old, 0), "legs"), "done");
 });

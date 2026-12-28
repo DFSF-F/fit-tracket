@@ -147,9 +147,11 @@ function renderCardio(v) {
 
 function renderToday() {
   const v = view();
-  const list = E.exercisesOf(state, v.day);
+  const list = E.exercisesOf(state, v.day, v.loc?.cycleIdx);
   const isCurrent = v.cur && v.cur.weekId === v.weekId && v.cur.day === v.day;
   const since = E.daysSinceLast(state, today);
+  const split = v.loc && E.exercisesOf(state, v.day).some((x) => x.cycles && x.cycles !== "all"); // состав дня зависит от цикла
+  const parity = v.loc?.cycleIdx % 2 ? "чётный" : "нечётный";
   const notice = ui.notice ? `<div class="notice" role="status"><p>${esc(ui.notice.text)}. <button type="button" class="btn btn--quiet" data-action="undo-skip">Вернуть</button></p></div>` : "";
   const gapNote = since >= E.BREAK.days && v.status === "open" && !v.cardio ? `<p class="hint">С последней тренировки прошло ${since} ${plural(since, "день", "дня", "дней")}. План ждал: можно продолжить с этой недели, нагрузка уже снижена, или пропустить.</p>` : "";
   const skipped = v.status === "skipped" ? `<div class="notice" role="status"><p>Эта тренировка пропущена, план идёт дальше. <button type="button" class="btn btn--quiet" data-action="restore" data-week="${v.weekId}" data-day="${v.day}">Вернуть в план</button></p></div>` : "";
@@ -167,6 +169,7 @@ function renderToday() {
       <p>${head}${v.status === "done" && !isCurrent ? ' <button type="button" class="btn" data-action="next">Следующая тренировка</button>' : ""}</p>
       ${v.cardio ? "" : `<div class="field"><label for="logdate">Дата записи</label><input class="input" id="logdate" type="date" data-action="date" value="${ui.date}" max="${today}"></div>`}
     </div>
+    ${split ? `<p class="hint">Состав этого дня чередуется по циклам: сейчас ${parity} цикл, в следующем будут другие упражнения.</p>` : ""}
     ${v.cardio ? renderCardio(v) : list.length ? `<div class="ex-list">${list.map((ex) => renderEx(ex, v)).join("")}</div>` : empty("В этом дне нет упражнений", "Добавь упражнения в настройках, и здесь появится план с весами.", `<a class="btn" href="#settings">К упражнениям</a>`)}
     ${v.status === "open" && (v.cardio || list.length) ? `<div class="actions"><button type="button" class="btn btn--quiet btn--danger" data-action="skip">Пропустить ${v.cardio ? "кардио" : "эту тренировку"}</button></div>` : ""}
     ${gapNote}
@@ -226,7 +229,10 @@ function renderPlan() {
     ${last ? `<p class="hint">По календарю: ${state.settings.weekendsOff ? "выходные пропускаются, " : ""}цикл до ${fmtDate(last)}.</p>` : ""}
     <div class="matrix-wrap"><table class="matrix">
       <thead><tr><th scope="col">Упражнение</th>${cycle.weeks.map((w) => `<th scope="col"${w.id === nowWeek ? ' class="now"' : ""}>${w.kind === "deload" ? "Р" : E.weekNo(E.weekById(state, w.id))}<small>${fmtRange(E.rangeOf(w))}</small></th>`).join("")}</tr></thead>
-      <tbody>${state.days.filter((d) => d.kind !== "cardio").map((d) => `<tr class="group"><td colspan="${n + 1}">${esc(d.title)}</td></tr>${E.exercisesOf(state, d.id).map((ex) => `<tr><th scope="row">${esc(ex.name)}${ex.variants.length > 1 ? `<small>${ex.variants.length} варианта</small>` : ""}</th>${cycle.weeks.map((w) => planCell(ex, w.id, w.id === nowWeek)).join("")}</tr>`).join("")}`).join("")}
+      <tbody>${state.days.filter((d) => d.kind !== "cardio").map((d) => {
+        const split = E.exercisesOf(state, d.id).some((x) => x.cycles && x.cycles !== "all");
+        return `<tr class="group"><td colspan="${n + 1}">${esc(d.title)}${split ? `, ${ci % 2 ? "чётные" : "нечётные"} циклы` : ""}</td></tr>${E.exercisesOf(state, d.id, ci).map((ex) => `<tr><th scope="row">${esc(ex.name)}${ex.variants.length > 1 ? `<small>${ex.variants.length} варианта</small>` : ""}</th>${cycle.weeks.map((w) => planCell(ex, w.id, w.id === nowWeek)).join("")}</tr>`).join("")}`;
+      }).join("")}
       <tr class="group"><td colspan="${n + 1}">Кардио</td></tr><tr><th scope="row">День кардио</th>${cycle.weeks.map((w) => cardioCell(w.id, w.id === nowWeek)).join("")}</tr></tbody>
     </table></div>
     ${current ? `<div class="actions">
@@ -337,11 +343,12 @@ const REFS = [
 function renderExForm(ex, i, n) {
   const many = ex.variants.length > 1;
   return `<details class="exform" data-ex="${ex.id}"${ui.openForms.has(ex.id) ? " open" : ""}>
-    <summary><span>${esc(ex.name)}</span><small>${ex.sets} × шаг ${fmtNum(ex.step)}, ${many ? `${ex.variants.length} варианта` : ex.variants[0].startWeight ? `${fmtNum(ex.variants[0].startWeight)} кг` : "вес не задан"}</small></summary>
+    <summary><span>${esc(ex.name)}</span><small>${ex.sets} × шаг ${fmtNum(ex.step)}${ex.cycles && ex.cycles !== "all" ? `, ${ex.cycles === "odd" ? "нечётные" : "чётные"} циклы` : ""}, ${many ? `${ex.variants.length} варианта` : ex.variants[0].startWeight ? `${fmtNum(ex.variants[0].startWeight)} кг` : "вес не задан"}</small></summary>
     <div class="fields">
       <div class="field"><label for="n-${ex.id}">Название</label><input class="input" id="n-${ex.id}" data-action="ex-name" data-ex="${ex.id}" value="${esc(ex.name)}"></div>
       <div class="field"><span>Подходы</span><div class="stepper"><button type="button" data-action="ex-sets" data-ex="${ex.id}" data-d="-1" aria-label="Минус подход"${ex.sets <= 1 ? " disabled" : ""}>−</button><output>${ex.sets}</output><button type="button" data-action="ex-sets" data-ex="${ex.id}" data-d="1" aria-label="Плюс подход"${ex.sets >= 6 ? " disabled" : ""}>+</button></div></div>
       <div class="field"><label for="s-${ex.id}">Шаг веса, кг</label><select class="input" id="s-${ex.id}" data-action="ex-step" data-ex="${ex.id}">${[1, 2, 2.5, 5].map((s) => `<option value="${s}"${s === ex.step ? " selected" : ""}>${fmtNum(s)}</option>`).join("")}</select></div>
+      <div class="field"><label for="c-${ex.id}">В каких циклах</label><select class="input" id="c-${ex.id}" data-action="ex-cycles" data-ex="${ex.id}">${E.CYCLE_SETS.map((c) => `<option value="${c.id}"${c.id === (ex.cycles || "all") ? " selected" : ""}>${c.title}</option>`).join("")}</select></div>
       <fieldset class="field field--wide"><legend>Варианты упражнения</legend>
         <p class="hint">Делаешь иногда другое движение вместо этого? Добавь его вариантом: у каждого варианта своя история и свой вес.</p>
         <div class="variants">${ex.variants.map((x, k) => `<div class="variant"><input class="input" aria-label="Название варианта" data-action="ex-variant-name" data-ex="${ex.id}" data-variant="${x.id}" value="${esc(x.name)}"><input class="input input--num" aria-label="Стартовый вес варианта, кг" type="number" inputmode="decimal" min="0" step="0.5" data-action="ex-variant-weight" data-ex="${ex.id}" data-variant="${x.id}" value="${x.startWeight || ""}" placeholder="кг">${ex.variants.length > 1 ? `<button type="button" class="btn btn--quiet btn--danger btn--x" data-action="ex-variant-del" data-ex="${ex.id}" data-variant="${x.id}" aria-label="Удалить вариант ${esc(x.name)}">×</button>` : ""}</div>`).join("")}</div>
@@ -367,7 +374,7 @@ function renderSettings() {
       </div>
     </section>
     <section class="section"><h2>Упражнения</h2>
-      <p class="hint">Переименуй под свои тренажёры, поставь стартовый вес для каждого варианта, с которого начнётся первый цикл, или удали лишнее. Два упражнения, которые чередуешь, объединяются вариантами внутри одного.</p>
+      <p class="hint">Переименуй под свои тренажёры, поставь стартовый вес для каждого варианта, с которого начнётся первый цикл, или удали лишнее. Два упражнения, которые чередуешь, объединяются вариантами внутри одного. Если день меняется от цикла к циклу, поставь упражнению «В нечётных циклах» или «В чётных циклах».</p>
       ${state.days.filter((d) => d.kind !== "cardio").map((d) => `<h3>${esc(d.title)}</h3>${E.exercisesOf(state, d.id).map((ex, i, all) => renderExForm(ex, i, all.length)).join("")}<div class="actions"><button type="button" class="btn" data-action="add-ex" data-day="${d.id}">Добавить упражнение</button></div>`).join("")}
     </section>
     <section class="section"><h2>Данные</h2>
@@ -385,6 +392,7 @@ function renderSettings() {
         <li><b>Разгрузка</b><p>После недель нагрузки: половина подходов на 75% веса последней рабочей недели, 8–10 повторов. На итоговую гипертрофию разгрузка не влияет, она для усталости и суставов, а числа здесь практический выбор.</p></li>
         <li><b>Циклы</b><p>Циклы идут один за другим без конца. Опорный уровень каждого варианта растёт, только когда выполняешь верх диапазона, поэтому из цикла в цикл план не уезжает сам по себе. Смена диапазона пересчитывает вес по Эпли, чтобы усилие оставалось тем же.</p></li>
         <li><b>Варианты</b><p>Разные движения в одном месте плана живут вариантами одного упражнения. Вес предсказывается по истории выбранного варианта, а перерыв считается по упражнению: мышца работала, каким бы вариантом ни.</p></li>
+        <li><b>По циклам</b><p>Упражнению можно задать, в каких циклах оно стоит: день ног чередуется, в нечётных упор на квадрицепс, в чётных на бицепс бедра. Мышца растёт от недельного объёма, поэтому при таком чередовании сторона без акцента 5–7 недель получает только поддерживающий объём. Равномернее давать обеим сторонам объём каждую неделю.</p></li>
         <li><b>1ПМ</b><p>Расчётный максимум одного повтора по Эпли, чтобы сравнивать тренировки с разным числом повторов.</p></li>
       </ul>
       <ul class="refs">${REFS.map(([who, what]) => `<li><b>${who}</b><br>${what}</li>`).join("")}</ul>
@@ -403,7 +411,8 @@ function render() {
   const cur = E.currentSlot(state);
   const loc = cur && E.weekById(state, cur.weekId);
   const weekTitle = (loc) => (loc.week.kind === "deload" ? "неделя разгрузки" : `неделя ${loc.weekIdx + 1} из ${loc.cycle.weeks.length}`);
-  $(".topbar p").textContent = loc ? (state.cycles.length > 1 ? `Цикл ${loc.cycleIdx + 1}, ${weekTitle(loc)}` : loc.week.kind === "deload" ? "Неделя разгрузки" : `Неделя ${loc.weekIdx + 1} из ${loc.cycle.weeks.length}`) : "";
+  // номер цикла в шапке: когда циклов несколько или состав дней зависит от цикла
+  $(".topbar p").textContent = loc ? (state.cycles.length > 1 || E.hasCycleSplit(state) ? `Цикл ${loc.cycleIdx + 1}, ${weekTitle(loc)}` : loc.week.kind === "deload" ? "Неделя разгрузки" : `Неделя ${loc.weekIdx + 1} из ${loc.cycle.weeks.length}`) : "";
   $(".banner").hidden = !storageError;
   $(".banner p").textContent = storageError || "";
   for (const s of SCREENS) {
@@ -591,6 +600,7 @@ document.addEventListener("change", (e) => {
   if (action === "weekends-toggle") { state.settings.weekendsOff = el.checked; commit(); return; }
   if (action === "ex-step" && ex) { ex.step = Number(el.value); store.save(state); return; }
   if (action === "ex-rotation" && ex) { ex.rotation = el.value; ui.variant = {}; store.save(state); return; }
+  if (action === "ex-cycles" && ex) { ex.cycles = el.value; resetSlot(); commit(); return; } // состав текущего дня мог измениться
   if (action === "ex-muscle" && ex) { const m = el.dataset.m; ex.muscles = el.checked ? [...ex.muscles, m] : ex.muscles.filter((x) => x !== m); store.save(state); return; }
   if (action === "import") {
     const file = el.files?.[0];

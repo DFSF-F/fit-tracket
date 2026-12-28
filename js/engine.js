@@ -45,6 +45,16 @@ export const ROTATIONS = [
   { id: "alternate", title: "Чередовать" },
 ];
 
+// В каких циклах стоит упражнение: во всех, только в нечётных (1, 3, 5…) или только в чётных (2, 4, 6…).
+// Так день чередуется от цикла к циклу, например ноги на квадрицепс и на бицепс бедра.
+export const CYCLE_SETS = [
+  { id: "all", title: "Во всех циклах" },
+  { id: "odd", title: "В нечётных циклах" },
+  { id: "even", title: "В чётных циклах" },
+];
+export const inCycle = (ex, cycleIdx) => cycleIdx == null || !ex.cycles || ex.cycles === "all" || (ex.cycles === "odd") === (cycleIdx % 2 === 0);
+export const hasCycleSplit = (state) => Object.values(state.exercises).some((ex) => ex.cycles && ex.cycles !== "all");
+
 const DAY_MS = 86400000;
 
 export function parseISO(iso) {
@@ -108,8 +118,10 @@ export function rangeOf(week) {
 
 // ---------- упражнения и варианты ----------
 
-export function exercisesOf(state, dayId) {
-  return state.days.find((d) => d.id === dayId)?.exercises.map((id) => state.exercises[id]).filter(Boolean) || [];
+// Упражнения дня; с номером цикла только те, что стоят в этом цикле
+export function exercisesOf(state, dayId, cycleIdx = null) {
+  const ids = state.days.find((d) => d.id === dayId)?.exercises || [];
+  return ids.map((id) => state.exercises[id]).filter((ex) => ex && inCycle(ex, cycleIdx));
 }
 
 export const liveSets = (sets) => sets.filter((s) => s.r > 0);
@@ -121,9 +133,9 @@ export const makeVariant = (name, startWeight = 0) => ({ id: uid("v"), name, sta
 export const variantOf = (ex, id) => ex.variants.find((v) => v.id === id) || ex.variants[0];
 export const variantIdOf = (set, ex) => variantOf(ex, set.v).id;
 
-export function defaultExercise(name, day, sets, step, muscles, variants = []) {
+export function defaultExercise(name, day, sets, step, muscles, variants = [], cycles = "all") {
   const list = variants.length ? variants : [[name]];
-  return { id: uid("ex"), name, day, sets, step, startWeight: 0, muscles, rotation: "last", variants: list.map(([n, w]) => makeVariant(n, w || 0)) };
+  return { id: uid("ex"), name, day, sets, step, startWeight: 0, muscles, rotation: "last", cycles, variants: list.map(([n, w]) => makeVariant(n, w || 0)) };
 }
 
 // ---------- недели и слоты ----------
@@ -156,7 +168,9 @@ export function isSkipped(state, weekId, day) {
 export function slotStatus(state, weekId, day) {
   if (findSession(state, weekId, day)) return "done";
   const info = dayById(state, day);
-  if (isSkipped(state, weekId, day) || (info?.kind === "workout" && !exercisesOf(state, day).length)) return "skipped";
+  const cycleIdx = weekById(state, weekId)?.cycleIdx;
+  // день без упражнений в этом цикле (все стоят в другом) план проходит мимо
+  if (isSkipped(state, weekId, day) || (info?.kind === "workout" && !exercisesOf(state, day, cycleIdx).length)) return "skipped";
   return "open";
 }
 
@@ -449,7 +463,8 @@ export function weeklyMuscleSets(state, date) {
   return counts;
 }
 
-// Стартовый шаблон под сплит пользователя: грудь и бицепс, спина и трицепс, ноги с упором на квадрицепс.
+// Стартовый шаблон под сплит пользователя: грудь и бицепс, спина и трицепс, ноги. День ног чередуется по циклам:
+// в нечётных упор на квадрицепс и одно упражнение на бицепс бедра, в чётных наоборот.
 const TEMPLATE = [
   ["Отжимания от брусьев с весом", "chest", 3, 2.5, ["chest", "triceps", "delts"]],
   ["Тренажёр, имитирующий брусья", "chest", 3, 2.5, ["chest", "triceps", "delts"]],
@@ -461,27 +476,32 @@ const TEMPLATE = [
   ["Подтягивания с весом", "back", 3, 2.5, ["back", "biceps"]],
   ["Трицепс, разгибания из-за головы", "back", 3, 2.5, ["triceps"]],
   ["Трицепс, разгибания в Смите из-за головы", "back", 3, 2.5, ["triceps"]],
+  ["Сгибания ног", "legs", 3, 2.5, ["hamstrings"], [["Двумя ногами"], ["По одной ноге"]], "even"],
+  ["Ягодичный мостик", "legs", 3, 5, ["glutes", "hamstrings"], [], "even"],
   ["Разгибания ног", "legs", 3, 2.5, ["quads"]],
-  ["Присед в гаке", "legs", 3, 5, ["quads", "glutes"]],
+  ["Присед в гаке", "legs", 3, 5, ["quads", "glutes"], [], "odd"],
   ["Икры", "legs", 4, 2.5, ["calves"]],
-  ["Бицепс бедра", "legs", 3, 2.5, ["hamstrings"], [["Сгибания ног"], ["Сгибания по одной ноге"], ["Ягодичный мостик"]]],
+  ["Бицепс бедра", "legs", 3, 2.5, ["hamstrings"], [["Сгибания ног"], ["Сгибания по одной ноге"], ["Ягодичный мостик"]], "odd"],
 ];
+// День ног прежних версий: если он не тронут, миграция включает в нём чередование по циклам
+const LEGS_V3 = ["Разгибания ног", "Присед в гаке", "Икры", "Бицепс бедра"];
 
 export function makeState({ today }) {
   const exercises = {};
   const days = DAYS.map((d) => ({ ...d, exercises: [] }));
-  for (const [name, day, sets, step, muscles, variants] of TEMPLATE) {
-    const ex = defaultExercise(name, day, sets, step, muscles, variants);
+  for (const [name, day, sets, step, muscles, variants, cycles] of TEMPLATE) {
+    const ex = defaultExercise(name, day, sets, step, muscles, variants, cycles);
     exercises[ex.id] = ex;
     days.find((d) => d.id === day).exercises.push(ex.id);
   }
-  return { v: 3, settings: { weeks: 4, deload: true, cardio: true, weekendsOff: true }, days, exercises, cycles: [makeCycle(today, 4, true)], sessions: [], skips: [] };
+  return { v: 4, settings: { weeks: 4, deload: true, cardio: true, weekendsOff: true }, days, exercises, cycles: [makeCycle(today, 4, true)], sessions: [], skips: [] };
 }
 
 // Приводит данные к текущей форме. В первой версии недели считались по календарю, во второй не было
 // кардио и вариантов: тренировки получают недели по дате, варианты и дни кардио дополняются на месте.
+// В третьей не было чередования по циклам: у упражнений появляется поле циклов, день ног шаблона чередуется.
 export function migrate(state, today) {
-  const fromV1 = state.v !== 2 && state.v !== 3;
+  const fromV1 = ![2, 3, 4].includes(state.v);
   state.skips = Array.isArray(state.skips) ? state.skips : [];
   for (const cycle of state.cycles) {
     cycle.id ||= uid("c");
@@ -497,7 +517,7 @@ export function migrate(state, today) {
     }
   }
   state.sessions = state.sessions.filter((s) => s.week && sessionHasData(s));
-  if (state.v !== 3) {
+  if (state.v !== 3 && state.v !== 4) {
     const cur = currentSlot(state); // считаем до добавления дня кардио
     state.settings.cardio ??= true;
     state.settings.weekendsOff ??= true;
@@ -510,6 +530,19 @@ export function migrate(state, today) {
     // кардио-дни до текущей тренировки уже прошли: отмечаем их пропущенными, чтобы план не вернулся назад
     if (cur) for (const s of allSlots(state)) if (s.day === "cardio" && slotOrder(state, s.weekId, s.day) < slotOrder(state, cur.weekId, cur.day)) skipSlot(state, s.weekId, s.day, today);
     state.v = 3;
+  }
+  if (state.v !== 4) {
+    for (const ex of Object.values(state.exercises)) ex.cycles = CYCLE_SETS.some((c) => c.id === ex.cycles) ? ex.cycles : "all";
+    const legs = dayById(state, "legs");
+    const list = exercisesOf(state, "legs");
+    if (list.length === LEGS_V3.length && list.every((ex, i) => ex.name === LEGS_V3[i])) {
+      list[1].cycles = "odd"; // присед в гаке: день на квадрицепс
+      list[3].cycles = "odd"; // единственное упражнение на бицепс бедра в день на квадрицепс
+      const added = TEMPLATE.filter((t) => t[1] === "legs" && t[6] === "even").map(([name, day, sets, step, muscles, variants, cycles]) => defaultExercise(name, day, sets, step, muscles, variants, cycles));
+      for (const ex of added) state.exercises[ex.id] = ex;
+      legs.exercises = [...added.map((ex) => ex.id), ...legs.exercises];
+    }
+    state.v = 4;
   }
   return ensureCycles(state, today);
 }
